@@ -212,22 +212,28 @@ function resolveBox(bars,i,boxes,tf){let x=Array.isArray(boxes)?boxes[i]:null;if
 function run(input,previousBoxes,options){
 const o=Object.assign({},DEFAULTS,options||{}),bars=cleanBars(input),warnings=[],marks=[],trades=[],series=[],liq=[],periods=[];
 const tf=expectedTf(o.intervalMinutes),meta=contractMeta(o.instrument,o);
-const stats={longW:0,longL:0,shortW:0,shortL:0,netUsd:meta.valid?0:null,minDist:NaN,maxDist:null,usdPerPriceUnit:meta.usdPerPriceUnit};
+// Pine: nz(request.currency_rate(...), 1.0). Mantener ese fallback en los cálculos y
+// conservar aparte la advertencia cuando la conversión no fue confirmada por el feed.
+const pineFx=finite(meta.fx)&&meta.fx>0?meta.fx:1,pineUsdPerPriceUnit=finite(meta.units)&&meta.units>0&&finite(o.lots)&&o.lots>0?o.lots*meta.units*pineFx:null;
+const stats={longW:0,longL:0,shortW:0,shortL:0,netUsd:finite(pineUsdPerPriceUnit)?0:null,minDist:NaN,maxDist:null,usdPerPriceUnit:pineUsdPerPriceUnit};
 const out=(reason)=>({name:'Liquidez + Caja (multi-par) · adaptación local',timeframe:tf,bars:bars.length,marks,trades,series,liq,periods,stats,summary:{signals:trades.length,closed:trades.filter(t=>t.status==='CLOSED').length,open:trades.filter(t=>t.status==='OPEN').length},warnings:[...(reason?[reason]:[]),...warnings,'Adaptación independiente, no reproducción exacta de TradingView; sin órdenes, alertas externas ni backtest validado.']});
 if(!tf)return out('Falta temporalidad para determinar D/M/12M.');
 if(!Array.isArray(previousBoxes)||previousBoxes.length!==bars.length)return out('Se requiere una caja previa cerrada y alineada por barra; no se reutiliza una única caja para todo el historial.');
 if(bars.length<o.atrLen)return out(`Historial insuficiente para ATR(${o.atrLen}).`);
 // Pine: useUsd = isGold and timeframe.isintraday (marco menor a 1D).
-const useUsd=meta.gold&&finite(o.intervalMinutes)&&o.intervalMinutes<1440,gate=useUsd&&!meta.valid;
-if(gate)warnings.push(meta.reason,'XAU bloqueado: no se calculan límites USD ni planes hasta verificar unidades, lote y conversión.');
-const atr=atrSeries(bars,o.atrLen),tick=finite(o.minTick)&&o.minTick>0?o.minTick:0,cutoff=bars[bars.length-1].t-o.lookbackDays*86400000;
+const useUsd=meta.gold&&finite(o.intervalMinutes)&&o.intervalMinutes<1440;
+// Pine usa nz(fx, 1.0): si no llega conversión, conserva las reglas de señal con FX=1.
+// No inferimos por ello resultados monetarios; la tabla USD queda sin dato si falta metadata fiable.
+const ruleUsdPerPriceUnit=pineUsdPerPriceUnit;
+if(useUsd&&!meta.valid)warnings.push('Pine usa FX=1 si falta conversión; se aplica ese fallback solo al filtro de distancia del oro. El P/L monetario queda sin verificar.');
+const asOf=finite(o.nowMs)?o.nowMs:Date.now(),atr=atrSeries(bars,o.atrLen),tick=finite(o.minTick)&&o.minTick>0?o.minTick:0,cutoff=asOf-o.lookbackDays*86400000;
 let hi=[],lo=[],trade=null,freeBar=0,lastPeriod=null;
 for(let i=0;i<bars.length;i++){
 const b=bars[i],box=resolveBox(bars,i,previousBoxes,tf),state={time:b.t,atr:atr[i],box:box?{high:box.high,low:box.low,atr:box.atr,periodId:box.periodId}:null,signals:[]};series.push(state);
 // 1) Pine: se resuelve la operación abierta antes de tocar niveles/señales de esta vela.
 if(trade&&i>trade.entryIndex){const sl=trade.dir===1?b.l<=trade.stop:b.h>=trade.stop,tp=trade.dir===1?b.h>=trade.target:b.l<=trade.target;
 if(sl||tp){const win=tp&&!sl;trade.status='CLOSED';trade.outcome=win?'TP':'SL';trade.exitIndex=i;trade.exitTime=b.t;trade.ambiguous=sl&&tp;trades.push(trade);
-if(trade.entryTime>=cutoff){if(trade.dir===1){win?stats.longW++:stats.longL++}else{win?stats.shortW++:stats.shortL++}if(stats.netUsd!==null)stats.netUsd+=(win?trade.plannedGain:-trade.plannedRisk)*meta.usdPerPriceUnit}
+if(trade.entryTime>=cutoff){if(trade.dir===1){win?stats.longW++:stats.longL++}else{win?stats.shortW++:stats.shortL++}if(stats.netUsd!==null)stats.netUsd+=(win?trade.plannedGain:-trade.plannedRisk)*pineUsdPerPriceUnit}
 freeBar=Math.max(i,trade.entryIndex+o.boxMin);trade=null}}
 // 2) Niveles ya existentes se barren antes de añadir los pivotes confirmados en esta vela.
 for(let j=hi.length-1;j>=0;j--)if(b.h>hi[j].price){hi[j].sweptIndex=i;hi[j].endIndex=i;hi.splice(j,1)}
@@ -238,35 +244,33 @@ if(pl){rl=Object.assign({side:'low',sweptIndex:null,endIndex:null,reason:null,at
 // 3) Caja previa y límites de distancia.
 const free=!trade&&i>freeBar;let rng=NaN,buyLevel=NaN,sellLevel=NaN,minDist=NaN,maxDist=null;
 if(box){rng=box.high-box.low;const boxAtr=finite(box.atr)&&box.atr>0?box.atr:rng;buyLevel=box.low+rng*o.buyPct/100;sellLevel=box.low+rng*o.sellPct/100;
-if(!gate){minDist=useUsd?o.minProfitUsd/meta.usdPerPriceUnit:boxAtr*o.moveFrac;maxDist=useUsd?(o.maxRiskUsd>0?o.maxRiskUsd/meta.usdPerPriceUnit:null):(o.stopFrac>0?boxAtr*o.stopFrac:null)}
+if(!useUsd||finite(ruleUsdPerPriceUnit)){minDist=useUsd?o.minProfitUsd/ruleUsdPerPriceUnit:boxAtr*o.moveFrac;maxDist=useUsd?(o.maxRiskUsd>0?o.maxRiskUsd/ruleUsdPerPriceUnit:null):(o.stopFrac>0?boxAtr*o.stopFrac:null)}
 stats.minDist=minDist;stats.maxDist=maxDist;
-if(lastPeriod!==box.periodId){lastPeriod=box.periodId;periods.push({periodId:box.periodId,startIndex:i,endIndex:i,high:box.high,low:box.low,atr:box.atr})}else periods[periods.length-1].endIndex=i}
+if(lastPeriod!==box.periodId){lastPeriod=box.periodId;periods.push({periodId:box.periodId,startIndex:i,endIndex:i,high:box.high,low:box.low,atr:box.atr})}periods[periods.length-1].endIndex=i}
 const plan=(dir,piv)=>{let lz=null;for(const z of dir===1?hi:lo)if(z.index>=i-o.rangeBars&&(!lz||(dir===1?z.price>lz.price:z.price<lz.price)))lz=z;
 let stop=piv.price-dir*atr[i]*o.stopAtr,risk=dir*(b.c-stop);if(o.capStop&&finite(maxDist)&&risk>maxDist){stop=b.c-dir*maxDist;risk=dir*(b.c-stop)}
 const target=lz?b.c+(lz.price-b.c)*o.tpFrac:NaN,gain=lz?dir*(target-b.c):NaN;
 const ok=!!lz&&gain>=minDist&&risk>tick&&(!finite(maxDist)||risk<=maxDist+tick);return{ok,stop,target,risk,gain,liq:lz?lz.price:NaN}};
-const lp=pl&&box&&!gate?plan(1,pl):null,sp=ph&&box&&!gate?plan(-1,ph):null;
+const lp=pl&&box?plan(1,pl):null,sp=ph&&box?plan(-1,ph):null;
 const longZone=!!pl&&!!box&&pl.price<=buyLevel,shortZone=!!ph&&!!box&&ph.price>=sellLevel,longNear=!!box&&b.c<=box.low+rng*o.entryPct/100,shortNear=!!box&&b.c>=box.high-rng*o.entryPct/100;
-const canOpen=free&&!!box&&!gate&&finite(atr[i]);
+const canOpen=free&&!!box&&finite(atr[i]);
 const longSignal=canOpen&&longZone&&longNear&&!!lp&&lp.ok,shortSignal=canOpen&&shortZone&&shortNear&&!!sp&&sp.ok&&!longSignal;
 // Motivo mostrado en cada zona (f_reason del Pine), calculado en la vela donde nace el pivote.
-const reasonOf=(opened,inZone,near,p)=>gate?'sin metadatos USD':opened?'abrió':!inZone?'fuera de filtro':!near?'entrada cerca del 50%':!free?'ya hay cuadro':(!p||!finite(p.gain))?'sin liquidez opuesta':p.gain<minDist?'poco recorrido':(finite(maxDist)&&p.risk>maxDist+tick)?'stop amplio':'no abrió';
+const reasonOf=(opened,inZone,near,p)=>opened?'abrió':!inZone?'fuera de filtro':!near?'entrada cerca del 50%':!free?'ya hay cuadro':(!p||!finite(p.gain))?'sin liquidez opuesta':p.gain<minDist?'poco recorrido':(finite(maxDist)&&p.risk>maxDist+tick)?'stop amplio':'no abrió';
 if(rl)rl.reason=reasonOf(longSignal,longZone,longNear,lp);if(rh)rh.reason=reasonOf(shortSignal,shortZone,shortNear,sp);
-if(!(longSignal||shortSignal)){state.reason=gate?'gold_contract_metadata_gate':!box?'missing_or_unverified_prior_box':!finite(atr[i])?'atr_unavailable':trade?'one_trade_at_a_time':!free?'box_min_cooldown':'entry_zone_filters';continue}
+if(!(longSignal||shortSignal)){state.reason=!box?'missing_or_unverified_prior_box':!finite(atr[i])?'atr_unavailable':trade?'one_trade_at_a_time':!free?'box_min_cooldown':'entry_zone_filters';continue}
 const dir=longSignal?1:-1,p=longSignal?lp:sp,piv=longSignal?pl:ph;
 trade={dir,entry:b.c,stop:p.stop,target:p.target,entryIndex:i,entryTime:b.t,entryLevel:piv.price,liquidity:p.liq,plannedRisk:p.risk,plannedGain:p.gain,usdPerPriceUnit:meta.usdPerPriceUnit,status:'OPEN'};
 state.signals.push(dir===1?'BUY':'SELL');marks.push({type:'entry',time:b.t,price:b.c,dir:dir===1?'BUY':'SELL',entryLevel:trade.entryLevel,stop:p.stop,target:p.target,plannedRisk:p.risk,plannedGain:p.gain,periodId:box.periodId});
 }
 if(trade)trades.push(Object.assign({},trade,{status:'OPEN'}));
-if(meta.gold&&meta.valid&&!useUsd)warnings.push('XAU en 1D o superior: el Pine usa límites por ATR de la caja (no USD), igual que aquí.');
+if(meta.gold&&!useUsd)warnings.push('XAU en 1D o superior: el Pine usa límites por ATR de la caja (no USD), igual que aquí.');
 warnings.push('Feed/contrato y calendario de cajas los aporta el caller: validar sesión, zona horaria, completitud y velas cerradas.');
-if(!meta.valid)warnings.push('Sin conversión USD verificada: se muestran niveles y planes sin cifras monetarias.');
+if(!meta.valid)warnings.push('El Pine usa FX=1 cuando falta conversión; las cifras USD reflejan ese fallback y no son una conversión real verificada.');
 return out();
 }
 const api={run,cleanBars,atrSeries,pivotAt,expectedTf,contractMeta,alignPriorBoxes,DEFAULTS};if(typeof module!=='undefined'&&module.exports)module.exports=api;root.ChartsLiquidezCajaHistory=api;
-})(typeof globalThis!=='undefined'?globalThis:this);
-
-</script>
+})(typeof globalThis!=='undefined'?globalThis:this);</script>
 <script>(function(root){'use strict';
 const DEFAULTS=Object.freeze({
   pivotLength:8, atrLength:14, atrMargin:0.2, minRR:1.5,
@@ -798,7 +802,7 @@ const n=H.atrSeries(completed.map(x=>({h:x.high,l:x.low,c:x.close})),14);higher=
 }
 const boxes=H.alignPriorBoxes(bars,higher,tf),catalog=s.instrument||{},digits=decimals(s.symbol),lastClose=bars.length?bars.at(-1).c:NaN,
 inst={ticker:s.symbol,currency:catalog.currency,type:catalog.type,pointValue:catalog.pointValue,contractSize:catalog.contractSize,fxToUsd:fxToUsdFor(s.symbol,catalog,lastClose)};
-const result=H.run(bars,boxes,{intervalMinutes:mins,instrument:inst,unitsManual:0,lots:.01,minTick:Math.pow(10,-digits)}),marks=[],T=timeAtFn(bars),fmt=v=>Number(v).toFixed(digits);
+const result=H.run(bars,boxes,{intervalMinutes:mins,instrument:inst,unitsManual:0,lots:.01,minTick:Math.pow(10,-digits),nowMs:now}),marks=[],T=timeAtFn(bars),fmt=v=>Number(v).toFixed(digits);
 // Cajas previas: una por periodo, como el Pine (cada caja termina en su última vela).
 const periods=result.periods.slice(-40);
 periods.forEach((p,k)=>{const last=k===periods.length-1,from=bars[p.startIndex].t/1000,to=bars[p.endIndex].t/1000,rg=p.high-p.low;
@@ -810,7 +814,7 @@ marks.push({type:'liqarea',from:z.time/1000,to:bars[endI].t/1000,top:z.price+hal
 const usd=result.stats.usdPerPriceUnit,money=v=>Number.isFinite(usd)?`$${(v*usd).toFixed(2)}`:fmt(v);
 for(const t of result.trades){const minEnd=bars[Math.min(bars.length-1,t.entryIndex+12)].t,to=(t.status==='OPEN'?bars.at(-1).t:Math.max(minEnd,t.exitTime||0))/1000,from=t.entryTime/1000;
 marks.push({type:'box',from,to,top:Math.max(t.entry,t.stop),bottom:Math.min(t.entry,t.stop),color:'#cc4141',fill:'rgba(220,55,55,.24)',label:''},{type:'box',from,to,top:Math.max(t.entry,t.target),bottom:Math.min(t.entry,t.target),color:'#288b53',fill:'rgba(38,158,81,.23)',label:''},
-{type:'point',time:from,price:t.entry,color:t.dir===1?'#158c4a':'#bd3434',labelBg:t.dir===1?'#238e43':'#bd3434',textColor:'#fff',label:t.status==='OPEN'?`${t.dir===1?'BUY':'SELL'} • +${money(t.plannedGain)} / -${money(t.plannedRisk)}`:`${t.dir===1?'BUY':'SELL'} ${t.outcome==='TP'?`TP +${money(t.plannedGain)}`:`SL -${money(t.plannedRisk)}`}`,above:t.dir===1})}
+{type:'point',time:from,price:Number.isFinite(t.entryLevel)?t.entryLevel:t.entry,color:t.dir===1?'#158c4a':'#bd3434',labelBg:t.dir===1?'#238e43':'#bd3434',textColor:'#fff',label:t.status==='OPEN'?`${t.dir===1?'BUY':'SELL'} • +${money(t.plannedGain)} / -${money(t.plannedRisk)}`:`${t.dir===1?'BUY':'SELL'} ${t.outcome==='TP'?`TP +${money(t.plannedGain)}`:`SL -${money(t.plannedRisk)}`}`,above:t.dir===1})}
 pushPrivate(s,key,marks);
 const st=result.stats,w=st.longW+st.shortW,tot=w+st.longL+st.shortL;
 floatTable(s,`Liquidez + Caja · ${s.symbol} ${s.interval}`,[['Ganadas / perdidas',`${w} / ${tot-w}`],['Acierto',tot?(100*w/tot).toFixed(1)+'%':'—'],['BUY W/L',`${st.longW} / ${st.longL}`],['SELL W/L',`${st.shortW} / ${st.shortL}`],['Neto sin costes',st.netUsd===null?'n/d (sin USD)':st.netUsd.toFixed(2)+' USD'],['Recorrido mín. / stop máx.',(Number.isFinite(st.minDist)?fmt(st.minDist):'—')+' / '+(st.maxDist===null||!Number.isFinite(st.maxDist)?'sin límite':fmt(st.maxDist))]],'bottom');
