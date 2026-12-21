@@ -509,15 +509,14 @@ function pdhl(i){const s=states[i],b=s.bars;if(!b.length||!s.daily.length)return
 function closedBars(s){return s.bars.filter(x=>!x.isOpen&&Number.isFinite(x.time)).map(b=>({t:b.time*1000,o:b.open,h:b.high,l:b.low,c:b.close,v:b.volume}));}
 function updateVolumeReadout(s,index){
  const box=$('#volume-readout'+index);if(!box)return;
- const bars=s.bars.filter(x=>!x.isOpen&&Number.isFinite(x.time)&&Number.isFinite(x.volume)&&x.volume>0);
+ const bars=s.bars.filter(x=>!x.isOpen&&Number.isFinite(x.time)&&Number.isFinite(x.open)&&Number.isFinite(x.high)&&Number.isFinite(x.low)&&Number.isFinite(x.close));
  if(bars.length<6){box.innerHTML='Lectura de tick volume: datos insuficientes.<small>BiQuote no entrega volumen real negociado; no identifica compras o ventas reales.</small>';return}
- const last=bars.at(-1),prev20=bars.slice(-21,-1),avg=prev20.length?prev20.reduce((a,x)=>a+x.volume,0)/prev20.length:NaN,ratio=avg>0?last.volume/avg:NaN,win=bars.slice(-5);
+ const last=bars.at(-1),prev20=bars.slice(-21,-1),avg=prev20.length===20&&prev20.every(x=>Number.isFinite(x.volume))?prev20.reduce((a,x)=>a+x.volume,0)/20:NaN,ratio=avg>0&&Number.isFinite(last.volume)?last.volume/avg:NaN,win=bars.slice(-5);
  let signed=0,total=0;
- for(const x of win){const range=x.high-x.low;if(range<=0||!Number.isFinite(range))continue;const pressure=Math.max(-1,Math.min(1,(x.close-x.open)/range));signed+=pressure*x.volume;total+=x.volume}
- const pct=total>0?100*signed/total:NaN,dir=last.close>last.open?'Alcista':last.close<last.open?'Bajista':'Neutra',bias=!Number.isFinite(pct)?'No disponible':pct>=20?'Presión compradora estimada':pct<=-20?'Presión vendedora estimada':'Presión mixta / sin sesgo claro',cls=pct>=20?'buy':pct<=-20?'sell':'',activity=Number.isFinite(ratio)?`${ratio.toFixed(2)}× la media de 20 · ${ratio>=1.5?'actividad alta':ratio<.75?'actividad baja':'actividad normal'}`:'media20 no disponible';
- box.innerHTML=`Última vela: <strong class="${last.close>last.open?'buy':last.close<last.open?'sell':''}">${dir}</strong> · actividad ${activity}<br>Últimas 5 velas: <strong class="${cls}">${bias}</strong>${Number.isFinite(pct)?` (${pct>0?'+':''}${pct.toFixed(0)}%)`:''}<small>Proxy = dirección/cuerpo de velas ponderado por tick volume. No equivale a flujo real de órdenes ni es recomendación de compra o venta.</small>`;
+ for(const x of win){const range=x.high-x.low,vol=x.volume;if(range<=0||!Number.isFinite(range)||!Number.isFinite(vol)||vol<=0)continue;const pressure=Math.max(-1,Math.min(1,(x.close-x.open)/range));signed+=pressure*vol;total+=vol}
+ const pct=total>0?100*signed/total:NaN,dir=last.close>last.open?'Alcista':last.close<last.open?'Bajista':'Neutra',bias=!Number.isFinite(pct)?'No disponible':pct>=20?'Presión compradora estimada':pct<=-20?'Presión vendedora estimada':'Presión mixta / sin sesgo claro',cls=pct>=20?'buy':pct<=-20?'sell':'',activity=Number.isFinite(ratio)?`${ratio.toFixed(2)}× la media de 20 · ${ratio>=1.5?'actividad alta':ratio<.75?'actividad baja':'actividad normal'}`:last.volume===0?'tick volume 0/no disponible':'media20 no disponible';
+ box.innerHTML=`Última vela cerrada: <strong class="${last.close>last.open?'buy':last.close<last.open?'sell':''}">${dir}</strong> · actividad ${activity}<br>Últimas 5 velas: <strong class="${cls}">${bias}</strong>${Number.isFinite(pct)?` (${pct>0?'+':''}${pct.toFixed(0)}%)`:''}<small>Proxy = dirección del cuerpo/rango ponderada por tick volume. No equivale a flujo real de órdenes ni es recomendación de compra o venta.</small>`;
 }
-
 function clearPrivate(s,key){s.marks=s.marks.filter(m=>m.privateKey!==key);}
 function pushPrivate(s,key,marks){for(const m of marks){m.privateKey=key;s.marks.push(m)}}
 function timeframeMinutes(s){return ({'1m':1,'5m':5,'15m':15,'30m':30,'1h':60,'4h':240,'1d':1440})[s.interval]||0}
